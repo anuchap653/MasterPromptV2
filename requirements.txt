@@ -1,0 +1,8 @@
+langchain>=0.1.13
+langchain-core>=0.1.33
+langchain-openai>=0.1.1
+langchain-google-genai>=1.0.1
+langgraph>=0.0.30
+python-dotenv>=1.0.1
+pydantic>=2.6.4
+colorama>=0.4.6
