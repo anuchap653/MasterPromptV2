@@ -20,6 +20,20 @@ This file provides instructional context for Gemini CLI when interacting with th
 ## Architecture & Flow
 The application follows a state-based workflow defined in `src/graph.py`:
 
+```mermaid
+graph TD
+    Start((Start)) --> UserInput[User Input]
+    UserInput --> UpdateChecklist[Node: Update Checklist]
+    UpdateChecklist --> CheckCompletion{Is Checklist Complete?}
+    
+    CheckCompletion -- No --> Chat[Node: Chat & Ask Questions]
+    Chat --> UserInput
+    
+    CheckCompletion -- Yes --> GeneratePrompt[Node: Generate Master Prompt]
+    GeneratePrompt --> SaveFile[Save MASTER_PROMPT.md]
+    SaveFile --> End((End))
+```
+
 1.  **`update_checklist` (Node):** Extracts project details from the conversation and updates a 5-point checklist:
     - Core Objective & MVP Features
     - Target User & User Flow

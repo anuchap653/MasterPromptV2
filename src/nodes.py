@@ -58,12 +58,15 @@ def update_checklist_node(state: AgentState) -> dict:
     parser = PydanticOutputParser(pydantic_object=ProjectChecklist)
     
     prompt = f"""Based on the following conversation, extract the current known project requirements into the 5 checklist categories.
-If a category is not yet discussed or agreed upon, set its value to null/None.
+IMPORTANT: If the user typed a NUMBER (e.g., "1", "2"), look at the AI's previous message to see what that choice represents and extract that full description.
+If a category is not yet discussed, preserve the value from the 'Previous checklist state' if it exists, otherwise set to null.
+
 Previous checklist state: {json.dumps(current_checklist)}
 
-Conversation:
+Conversation History:
 """
-    for msg in state["messages"][-4:]: # Use recent context
+    # Use more context (last 10 messages) to ensure choices are visible
+    for msg in state["messages"][-10:]: 
         role = "User" if isinstance(msg, HumanMessage) else "AI"
         prompt += f"{role}: {msg.content}\n"
         
@@ -74,10 +77,13 @@ Conversation:
         parsed = parser.invoke(response.content)
         new_checklist = parsed.model_dump()
         
-        # Determine if complete (all fields must be non-null and not just whitespace)
-        # We use a lower threshold (> 1) to support short valid answers like "Web" or "No"
+        # Determine if complete (all fields must be non-null and not just whitespace or 'none')
         is_complete = all(
-            v is not None and isinstance(v, str) and len(v.strip()) > 1 
+            v is not None and 
+            isinstance(v, str) and 
+            len(v.strip()) >= 1 and 
+            v.lower().strip() != "none" and 
+            v.lower().strip() != "null"
             for v in new_checklist.values()
         )
         
