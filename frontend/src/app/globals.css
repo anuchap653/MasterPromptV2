@@ -1,0 +1,28 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --foreground-rgb: 0, 0, 0;
+  --background-start-rgb: 214, 219, 220;
+  --background-end-rgb: 255, 255, 255;
+}
+
+body {
+  color: rgb(var(--foreground-rgb));
+  background-color: #F8FAFC;
+}
+
+@layer components {
+  .chat-container {
+    @apply flex flex-col h-[calc(100vh-120px)] overflow-y-auto p-4 space-y-4;
+  }
+  
+  .user-bubble {
+    @apply bg-[#007AFF] text-white rounded-[24px] rounded-tr-none px-6 py-4 max-w-[85%] self-end shadow-md font-medium;
+  }
+  
+  .ai-bubble {
+    @apply bg-white border border-slate-100 text-slate-800 rounded-[24px] rounded-tl-none px-6 py-4 max-w-[85%] self-start shadow-sm font-medium;
+  }
+}

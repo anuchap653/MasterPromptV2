@@ -1,121 +1,111 @@
 import os
-import sys
+import json
+from datetime import datetime
+from typing import List, Optional
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 from dotenv import load_dotenv
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import HumanMessage, AIMessage
+
+# Local Modules
 from src.graph import build_graph
-from colorama import init, Fore, Style
+from src.database import save_session_db, load_sessions_db, delete_session_db, get_supabase_client
 
-# Initialize colorama for colored terminal output
-init(autoreset=True)
+load_dotenv(override=True)
 
-def main():
-    print(Fore.CYAN + Style.BRIGHT + "=========================================")
-    print(Fore.CYAN + Style.BRIGHT + "   Welcome to The Prompt Architect   ")
-    print(Fore.CYAN + Style.BRIGHT + "=========================================")
-    
-    # Load env vars
-    load_dotenv()
-    
-    model_name = os.getenv("LLM_MODEL", "gemini-1.5-flash")
-    if "gemini" in model_name.lower():
-        if not os.getenv("GOOGLE_API_KEY") or "AIza" not in os.getenv("GOOGLE_API_KEY"):
-            print(Fore.RED + "Error: GOOGLE_API_KEY not found or invalid in .env file.")
-            print(Fore.YELLOW + "Please update your .env file and restart.")
-            sys.exit(1)
-    else:
-        if not os.getenv("OPENROUTER_API_KEY") or os.getenv("OPENROUTER_API_KEY") == "your_openrouter_api_key_here":
-            print(Fore.RED + "Error: OPENROUTER_API_KEY not found in .env file.")
-            print(Fore.YELLOW + "Please update your .env file and restart.")
-            sys.exit(1)
+app = FastAPI(title="The Prompt Architect API")
 
-    app = build_graph()
-    
-    # Initialize State
-    state = {
-        "messages": [],
-        "checklist": {},
-        "is_complete": False,
-        "final_prompt": ""
-    }
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
-    print(Fore.GREEN + "\nArchitect: Hello! I'm your Prompt Architect. Let's design your next application.")
-    print(Fore.GREEN + "Tell me a bit about what you want to build.")
-    
-    while True:
-        try:
-            user_input = input(Fore.YELLOW + "\nYou: " + Style.RESET_ALL)
-            if user_input.lower() in ["quit", "exit", "q"]:
-                break
-                
-            state["messages"].append(HumanMessage(content=user_input))
-            
-            # Show thinking status
-            print(Fore.CYAN + "\nArchitect is thinking...", end="\r")
-            
-            # Run graph
-            result = app.invoke(state)
-            
-            # Clear thinking status line
-            print(" " * 30, end="\r")
-            
-            # Update local state with result
-            state["messages"] = result.get("messages", state["messages"])
-            state["checklist"] = result.get("checklist", state["checklist"])
-            state["is_complete"] = result.get("is_complete", state["is_complete"])
-            state["final_prompt"] = result.get("final_prompt", state["final_prompt"])
-            
-            # Print AI response
-            if state.get("is_complete") and state.get("final_prompt"):
-                # ... (existing completion logic)
-                print(Fore.CYAN + "\n" + "="*50)
-                print(Fore.CYAN + "🎉 Checklist Complete! Generating Master Prompt...")
-                print(Fore.CYAN + "="*50 + "\n")
-                
-                print(Fore.WHITE + state["final_prompt"])
-                
-                # Save to file
-                with open("MASTER_PROMPT.md", "w") as f:
-                    f.write(state["final_prompt"])
-                print(Fore.GREEN + "\n✅ Master Prompt saved to MASTER_PROMPT.md!")
-                break
-            else:
-                # Print the latest AI message with color parsing
-                latest_msg = state["messages"][-1].content
-                
-                print("\n" + Fore.GREEN + "Architect:")
-                
-                # Split and colorize
-                for line in latest_msg.split("\n"):
-                    if "[INFO]" in line:
-                        print(Fore.WHITE + line.replace("[INFO]", "").strip())
-                    elif "[QUESTION]" in line:
-                        print(Fore.YELLOW + Style.BRIGHT + line.replace("[QUESTION]", "").strip())
-                    elif "[CHOICES]" in line:
-                        print(Fore.CYAN + line.replace("[CHOICES]", "").strip())
-                    else:
-                        print(Fore.GREEN + line)
+class ChatMessage(BaseModel):
+    role: str # 'user' or 'ai'
+    content: str
 
-                # Show visual checklist progress
-                checklist = state.get("checklist", {})
-                print(Fore.BLACK + Style.BRIGHT + "\n--- Progress Checklist ---")
-                keys = [
-                    ("core_objective", "Objective"),
-                    ("target_user_flow", "User Flow"),
-                    ("tech_stack", "Tech Stack"),
-                    ("design_concept", "Design"),
-                    ("external_integrations", "Integrations")
-                ]
-                for key, label in keys:
-                    val = checklist.get(key)
-                    status = Fore.GREEN + "✅" if (val and len(str(val)) > 1) else Fore.RED + "❌"
-                    print(f"{status} {Fore.WHITE}{label}", end="  ")
-                print("\n" + Fore.BLACK + Style.BRIGHT + "--------------------------")
-                
-        except KeyboardInterrupt:
-            break
-        except Exception as e:
-            print(Fore.RED + f"\nAn error occurred: {e}")
-            break
+class ChatRequest(BaseModel):
+    user_id: str
+    user_email: Optional[str] = "unknown"
+    session_id: str
+    messages: List[ChatMessage]
+    checklist: dict
+    language: str = "th"
+
+graph = build_graph()
+supabase = get_supabase_client()
+
+@app.get("/")
+async def health_check():
+    return {"status": "online", "model": os.getenv("LLM_MODEL")}
+
+@app.get("/sessions/{user_id}")
+async def get_sessions(user_id: str):
+    try:
+        sessions = load_sessions_db(supabase, user_id)
+        return sessions
+    except Exception as e:
+        print(f"Get Sessions Error: {e}")
+        raise HTTPException(status_code=500, detail="Failed to load sessions")
+
+@app.delete("/sessions/{user_id}/{session_id}")
+async def delete_session(user_id: str, session_id: str):
+    try:
+        delete_session_db(supabase, session_id, user_id)
+        return {"status": "deleted"}
+    except Exception as e:
+        print(f"Delete Session Error: {e}")
+        raise HTTPException(status_code=500, detail="Failed to delete session")
+
+@app.post("/invoke")
+async def invoke_architect(req: ChatRequest):
+    try:
+        # Convert to LangChain format
+        langchain_msgs = [
+            HumanMessage(content=m.content) if m.role == "user" else AIMessage(content=m.content) 
+            for m in req.messages
+        ]
+        
+        initial_state = {
+            "messages": langchain_msgs,
+            "checklist": req.checklist,
+            "is_complete": False,
+            "final_prompt": "",
+            "thai_summary": "",
+            "language": req.language
+        }
+        
+        result = graph.invoke(initial_state)
+        messages_out = [{"role": "user" if isinstance(m, HumanMessage) else "ai", "content": m.content} for m in result.get("messages", [])]
+        
+        # --- DATA SYNC ---
+        save_data = {
+            "messages": messages_out,
+            "checklist": result.get("checklist"),
+            "is_complete": result.get("is_complete"),
+            "final_prompt": result.get("final_prompt"),
+            "thai_summary": result.get("thai_summary"),
+            "updated_at": datetime.now().isoformat() # Added timestamp
+        }
+        
+        save_session_db(supabase, req.user_id, req.session_id, save_data, user_email=req.user_email)
+        
+        return {
+            "messages": messages_out,
+            "checklist": result.get("checklist", {}),
+            "is_complete": result.get("is_complete", False),
+            "final_prompt": result.get("final_prompt", ""),
+            "thai_summary": result.get("thai_summary", "")
+        }
+        
+    except Exception as e:
+        print(f"Invoke Error: {e}")
+        raise HTTPException(status_code=500, detail="Architect processing failed")
 
 if __name__ == "__main__":
-    main()
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000)

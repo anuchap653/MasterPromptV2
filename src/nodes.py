@@ -10,6 +10,7 @@ from src.prompts import SYSTEM_PROMPT, MASTER_PROMPT_TEMPLATE
 
 def _get_llm():
     model_name = os.getenv("LLM_MODEL", "gemini-1.5-flash")
+    hf_token = os.getenv("HUGGINGFACEHUB_API_TOKEN")
     
     if "gemini" in model_name.lower():
         return ChatGoogleGenerativeAI(
@@ -17,6 +18,16 @@ def _get_llm():
             google_api_key=os.getenv("GOOGLE_API_KEY"),
             temperature=0.7,
             max_tokens=2048
+        )
+    
+    # If Hugging Face token is provided and model looks like an HF model
+    if hf_token and ("/" in model_name or "llama" in model_name.lower()):
+        return ChatOpenAI(
+            model=model_name,
+            openai_api_base="https://router.huggingface.co/v1/",
+            openai_api_key=hf_token,
+            max_tokens=2048,
+            temperature=0.7
         )
     
     return ChatOpenAI(
@@ -56,12 +67,21 @@ def chat_node(state: AgentState) -> dict:
     checklist = state.get("checklist", {})
     language = state.get("language", "th")
     
+    # Define strictly ordered fields
+    core_fields = ["core_objective", "target_user_flow", "tech_stack", "design_concept", "external_integrations"]
+    
+    # The current topic is the first one that is None or Empty
+    current_topic = next((f for f in core_fields if not checklist.get(f)), "final_review")
+    
+    status_str = format_checklist_status(checklist)
     sys_msg_content = SYSTEM_PROMPT.format(
-        checklist_status=format_checklist_status(checklist),
+        checklist_status=status_str,
         language="THAI" if language == "th" else "ENGLISH"
     )
-    # Append a strict reminder at the end of system message
-    sys_msg_content += "\n\nCRITICAL: You MUST include [INFO], [QUESTION], and EXACTLY 4 CHOICES labeled [C1], [C2], [C3], [C4] in your response. DO NOT ask open questions."
+    
+    # STRICTURE: Force focus on current_topic only
+    focus_directive = f"\n\n[STRICT DIRECTIVE] Focus ONLY on resolving the topic: '{current_topic}'. Even if the user asks something else, answer them and then ASK the '{current_topic}' question again with choices [C1-C4]. DO NOT move to the next topic until '{current_topic}' is filled."
+    sys_msg_content += focus_directive
     
     messages = [SystemMessage(content=sys_msg_content)] + list(state["messages"])
     
@@ -73,20 +93,37 @@ def update_checklist_node(state: AgentState) -> dict:
     current_checklist = state.get("checklist", {})
     parser = PydanticOutputParser(pydantic_object=ProjectChecklist)
     
-    prompt = f"""Extract project requirements from the conversation.
+    last_user_msg = ""
+    for msg in reversed(state["messages"]):
+        if isinstance(msg, HumanMessage):
+            last_user_msg = msg.content
+            break
+
+    # --- FAST PATH FOR CONFIRMATION ---
+    core_fields = ["core_objective", "target_user_flow", "tech_stack", "design_concept", "external_integrations"]
+    all_core_filled = all(current_checklist.get(f) is not None for f in core_fields)
+    
+    if all_core_filled:
+        if any(word in last_user_msg.lower() for word in ["confirm", "✅", "ยืนยัน", "ตกลง", "ถูกต้อง", "เริ่มสร้าง"]):
+            if not any(word in last_user_msg.lower() for word in ["edit", "แก้ไข", "เปลี่ยน"]):
+                current_checklist["confirmed"] = True
+                return {"checklist": current_checklist, "is_complete": True}
+
+    prompt = f"""Extract project requirements into JSON.
     
     STRICT RULES:
-    1. ALWAYS generate a creative 'project_name' in English if you know the core objective.
-    2. Extract only EXPLICITLY confirmed or selected values.
-    3. If user picks a number (e.g., "1"), map it to the description from your PREVIOUS message.
-    4. Set 'confirmed' to true ONLY if the user explicitly confirms the final review summary.
-    5. Keep all extracted values in 100% English.
+    1. Translate requirements to Technical English.
+    2. Map numbers to descriptions from AI's PREVIOUS message.
+    3. EDITING: If user selects an "Edit" choice, set that field to null.
+    4. CONFIRMATION: If user confirms (e.g. "Confirm", "Yes", "✅"), set 'confirmed' to true.
+    5. Keep existing values if the user didn't change them.
     
-    Current Checklist State: {json.dumps(current_checklist)}
+    Current Status: {json.dumps(current_checklist)}
+    User said: "{last_user_msg}"
     
-    Conversation:
+    Recent Chat:
     """
-    for msg in state["messages"]: 
+    for msg in state["messages"][-6:]: 
         role = "User" if isinstance(msg, HumanMessage) else "AI"
         prompt += f"{role}: {msg.content}\n"
         
@@ -94,38 +131,30 @@ def update_checklist_node(state: AgentState) -> dict:
     
     try:
         response = llm.invoke([HumanMessage(content=prompt)])
-        
-        # Robust JSON Extraction using Regex
         import re
         json_match = re.search(r"\{.*\}", response.content, re.DOTALL)
         if not json_match:
             return {"checklist": current_checklist, "is_complete": False}
             
-        parsed = json.loads(json_match.group(0))
-        new_checklist = parsed
+        new_checklist = json.loads(json_match.group(0))
         
-        def is_valid(v):
-            if v is None: return False
-            if isinstance(v, bool): return True
-            val = str(v).lower().strip()
-            return val not in ["", "null", "none", "n/a", "pending"] and len(val) >= 2
-
-        # PRESERVATION & MERGE
         final_checklist = current_checklist.copy()
         for k, v in new_checklist.items():
-            if is_valid(v):
-                final_checklist[k] = v
+            if v is None or str(v).lower() in ["null", "none", "unknown"]:
+                final_checklist[k] = None
+            else:
+                val_str = str(v).lower().strip()
+                if len(val_str) >= 2 and val_str not in ["n/a", "pending"]:
+                    final_checklist[k] = v
 
-        # FALLBACK: Auto-name if objective exists
-        if not is_valid(final_checklist.get("project_name")) and is_valid(final_checklist.get("core_objective")):
-            final_checklist["project_name"] = " ".join(str(final_checklist["core_objective"]).split()[:2]) + " App"
+        # Manual override for confirmation keywords
+        if any(word in last_user_msg.lower() for word in ["confirm", "✅", "ยืนยัน", "ตกลง", "ถูกต้อง"]):
+            final_checklist["confirmed"] = True
+        if any(word in last_user_msg.lower() for word in ["edit", "แก้ไข", "เปลี่ยน"]):
+            final_checklist["confirmed"] = False
 
-        # Check essential fields
-        core_fields = ["core_objective", "target_user_flow", "tech_stack", "design_concept", "external_integrations"]
-        all_core_filled = all(is_valid(final_checklist.get(f)) for f in core_fields)
-        
-        # Determine is_complete
-        is_complete = all_core_filled and final_checklist.get("confirmed") == True
+        all_core_filled_now = all(final_checklist.get(f) is not None for f in core_fields)
+        is_complete = all_core_filled_now and final_checklist.get("confirmed") == True
         
         return {"checklist": final_checklist, "is_complete": is_complete}
     except Exception as e:
@@ -136,40 +165,52 @@ def generate_prompt_node(state: AgentState) -> dict:
     checklist = state.get("checklist", {})
     llm = _get_llm()
     
-    # One final call to generate everything in one shot
-    system_instruction = """You are a Master Prompt Architect. 
-Your task is to generate the FINAL result in JSON format:
-{
-  "master_prompt": "A 100% English, highly professional technical prompt based on the checklist.",
-  "thai_summary": "A brief summary of what this project is and its features in THAI for the user."
-}
-"""
-    user_data = f"""Project Name: {checklist.get('project_name', 'New Application')}
-Checklist: {json.dumps(checklist)}
-Template: {MASTER_PROMPT_TEMPLATE}
-"""
-    
-    response = llm.invoke([
-        SystemMessage(content=system_instruction),
-        HumanMessage(content=user_data)
-    ])
-    
-    # Parse JSON (handle markdown code blocks and extra text if present)
-    import re
-    json_match = re.search(r"\{.*\}", response.content, re.DOTALL)
-    if json_match:
-        content = json_match.group(0)
-    else:
-        content = response.content
+    system_instruction = f"""You are a Master Prompt Architect. 
+Your task is to generate a professional, high-quality technical blueprint in JSON format.
 
+STRUCTURE FOR 'master_prompt':
+Use Markdown headers (##) for these sections:
+1. Executive Summary
+2. Technical Architecture (Stack: {checklist.get('tech_stack')})
+3. System Logic Flow (MANDATORY: Include a detailed Mermaid.js graph TD flowchart.)
+4. User Experience & Flow
+5. UI/UX Design Specifications
+6. Integration Requirements
+
+OUTPUT FORMAT:
+{{
+  "master_prompt": "The full structured Markdown text...",
+  "thai_summary": "สรุปสั้นๆ เป็นภาษาไทย..."
+}}
+"""
+    user_data = f"Checklist Data: {json.dumps(checklist)}"
+    
     try:
+        response = llm.invoke([
+            SystemMessage(content=system_instruction),
+            HumanMessage(content=user_data)
+        ])
+        
+        import re
+        json_match = re.search(r"\{.*\}", response.content, re.DOTALL)
+        content = json_match.group(0) if json_match else response.content
         parsed = json.loads(content)
+        
+        final_msg = AIMessage(content=f"✅ {parsed.get('thai_summary', 'สถาปนิกออกแบบแผนผังระบบเสร็จสมบูรณ์แล้ว!')}\n\nพิมพ์เขียวของคุณพร้อมใช้งานแล้ว คุณสามารถดาวน์โหลดหรือก๊อปปี้ได้ที่แผงควบคุมด้านขวา")
+        
         return {
-            "final_prompt": parsed.get("master_prompt", ""),
-            "thai_summary": parsed.get("thai_summary", "สถาปนิกออกแบบเสร็จเรียบร้อยแล้ว!")
+            "final_prompt": parsed.get("master_prompt", response.content),
+            "thai_summary": parsed.get("thai_summary", "สถาปนิกออกแบบแผนผังระบบเสร็จสมบูรณ์แล้ว!"),
+            "is_complete": True,
+            "checklist": checklist,
+            "messages": [final_msg]
         }
-    except:
+    except Exception as e:
+        print(f"Generation Error: {e}")
         return {
             "final_prompt": response.content,
-            "thai_summary": "สถาปนิกออกแบบเสร็จเรียบร้อยแล้ว!"
+            "thai_summary": "สถาปนิกออกแบบแผนผังระบบเสร็จสมบูรณ์แล้ว!",
+            "is_complete": True,
+            "checklist": checklist,
+            "messages": [AIMessage(content="✅ ออกแบบพิมพ์เขียวเสร็จเรียบร้อยแล้วครับ!")]
         }

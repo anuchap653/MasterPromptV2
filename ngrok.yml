@@ -1,0 +1,11 @@
+version: "2"
+authtoken: 3BoEkSPxFuXPKIh9bC3wFEtxYig_48WedLuSNCjA1VUHigmQZ
+tunnels:
+  frontend:
+    proto: http
+    addr: 3000
+    hostname: orthoscopic-kaysen-unexplainable.ngrok-free.dev
+  backend:
+    proto: http
+    addr: 8000
+    # ไม่มี hostname = สุ่มชื่อใหม่ให้ฟรี
